@@ -1,0 +1,24 @@
+# Сборка
+.build/
+*.app/
+*.dmg
+
+# macOS и IDE
+.DS_Store
+.idea/
+.vscode/
+xcuserdata/
+
+# Секреты и авторизация
+.env
+.env.*
+!.env.example
+.codex/
+auth.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Логи
+*.log

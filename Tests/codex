@@ -1,0 +1,22 @@
+#!/bin/sh
+log="$CODEX_HOME/calls"
+echo "launch $*" >> "$log"
+if [ "$1" = "--help" ]; then echo "  app-server  Run"; exit 0; fi
+while IFS= read -r line; do
+    echo "$line" >> "$log"
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    mode=$(cat "$CODEX_HOME/mode" 2>/dev/null)
+    case "$mode:$line" in
+      offline:*rateLimits*) exit 1 ;;
+      logout:*account*read*) printf '{"id":%s,"result":{"account":null}}\n' "$id"; continue ;;
+      changed:*rateLimits*) exit 1 ;;
+      changed:*account*) printf '{"id":%s,"result":{"account":{"type":"chatgpt","email":"other@example.com"}}}\n' "$id"; continue ;;
+    esac
+    case "$line" in
+      *initialized*) continue ;;
+      *initialize*) result='{}' ;;
+      *rateLimits*) result='{"rateLimitsByLimitId":{"codex":{"secondary":{"usedPercent":24,"windowDurationMins":300},"primary":{"usedPercent":100,"windowDurationMins":10080}}}}' ;;
+      *) result='{"account":{"type":"chatgpt","email":"test@example.com"}}' ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
