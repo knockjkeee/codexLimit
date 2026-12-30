@@ -2,6 +2,26 @@ import AppKit
 import Observation
 import Network
 
+struct Forecast {
+    let start: Date
+    let initial: WindowLimit
+    var exhaustion: Date?
+
+    func estimate(_ item: WindowLimit, at now: Date) -> Date? {
+        let elapsed = now.timeIntervalSince(start)
+        let spent = initial.remaining - item.remaining
+        guard elapsed >= 300, spent > 0, item.remaining > 0 else { return nil }
+        return now.addingTimeInterval(elapsed * Double(item.remaining) / Double(spent))
+    }
+}
+
+struct ResetOffer: Equatable {
+    let identity: Identity
+    let accountId: String?
+    let count: Int
+    let credit: Usage.Credit?
+}
+
 @MainActor @Observable
 final class Monitor {
     private(set) var settings: Preferences
@@ -11,6 +31,31 @@ final class Monitor {
     private(set) var updated: Date?
     private(set) var identity: Identity?
     private(set) var limits: Limits?
+    private(set) var tokens: TokenUsage?
+    private var credits: Usage.ResetCredits?
+    var resetCount: Int? { credits?.availableCount }
+    private var pendingReset: ResetOffer?
+    private var consuming = false
+    private(set) var resetMessage: String?
+
+    var resetOffer: ResetOffer? {
+        guard allowed, !stale, let identity, let credits, credits.availableCount > 0,
+              identity.userId != nil || identity.account?.email != nil || accountId != nil,
+              limits != nil else { return nil }
+        let next = credits.next(at: Date())
+        guard credits.credits == nil || next != nil else { return nil }
+        return ResetOffer(identity: identity, accountId: accountId, count: credits.availableCount, credit: next)
+    }
+
+    func redeem(_ offer: ResetOffer) {
+        guard !reading, pendingReset == nil, !consuming, offer == resetOffer else { return }
+        pendingReset = offer
+        resetMessage = nil
+        refresh()
+    }
+
+    private(set) var forecasts: [Int: Forecast] = [:]
+    private var accountId: String?
     private(set) var status = "Выключено"
     private(set) var allowed = false
     private(set) var stale = false
@@ -100,6 +145,13 @@ final class Monitor {
     private func clear() {
         resetTimer?.cancel()
         identity = nil
+        accountId = nil
+        forecasts = [:]
+        tokens = nil
+        credits = nil
+        pendingReset = nil
+        consuming = false
+        resetMessage = nil
         limits = nil
         updated = nil
         stale = false
@@ -177,12 +229,62 @@ final class Monitor {
             if current != identity { clear() }
             identity = current
             return
+        case .tokens(let usage):
+            if limits != nil { tokens = usage }
+            return
         case .usage(let response):
+            let now = Date()
+            if response.accountId != accountId {
+                forecasts = [:]
+                resetMessage = nil
+            }
+            accountId = response.accountId
+            tokens = nil
+            credits = response.rateLimitResetCredits
+            for minutes in [300, 10080] {
+                guard let item = response.codex?.window(minutes), let reset = item.reset, reset > now else {
+                    forecasts[minutes] = nil
+                    continue
+                }
+                if let previous = limits?.window(minutes), previous.reset == reset,
+                   previous.remaining >= item.remaining, var forecast = forecasts[minutes] {
+                    forecast.exhaustion = forecast.estimate(item, at: now)
+                    forecasts[minutes] = forecast
+                } else {
+                    forecasts[minutes] = Forecast(start: now, initial: item)
+                }
+            }
             limits = response.codex
-            updated = limits == nil ? nil : Date()
+            updated = limits == nil ? nil : now
             stale = false
             status = limits == nil ? "Лимиты Codex недоступны" : "IP разрешён"
             scheduleReset()
+            if let offer = pendingReset {
+                pendingReset = nil
+                if offer == resetOffer, limits?.windows.contains(where: { $0.remaining < 100 }) == true {
+                    consuming = true
+                    status = "Применяем сброс…"
+                    codex.consume(creditId: offer.credit?.id)
+                    return
+                }
+                resetMessage = "Данные изменились или лимиты полны. Сброс отменён."
+            }
+        case .reset(let outcome):
+            consuming = false
+            switch outcome {
+            case "reset":
+                resetMessage = "Сброс применён"
+                forecasts = [:]
+            case "nothingToReset": resetMessage = "Сейчас нечего сбрасывать"
+            case "noCredit": resetMessage = "Нет доступных сбросов"
+            case "alreadyRedeemed": resetMessage = "Этот сброс уже использован"
+            default: resetMessage = "Результат неизвестен. Проверьте историю сбросов."
+            }
+            credits = nil
+            stale = true
+            reading = false
+            refresh()
+            return
         case .login:
             clear()
             status = "Войдите в Codex CLI"
@@ -190,6 +292,12 @@ final class Monitor {
             clear()
             status = "Codex CLI не найден или устарел"
         case .disconnected:
+            pendingReset = nil
+            if consuming {
+                consuming = false
+                credits = nil
+                resetMessage = "Связь прервалась. Проверьте историю сбросов."
+            }
             if identity?.userId == nil && identity?.account?.email == nil { clear() }
             stale = limits != nil
             status = stale ? "Данные устарели" : "Нет связи с Codex"
@@ -208,7 +316,9 @@ final class Monitor {
 
     private func scheduleReset() {
         resetTimer?.cancel()
-        guard let date = limits?.windows.compactMap(\.reset).filter({ $0 > Date() }).min() else { return }
+        var dates = limits?.windows.compactMap(\.reset) ?? []
+        if let expiry = resetOffer?.credit?.expiry { dates.append(expiry) }
+        guard let date = dates.filter({ $0 > Date() }).min() else { return }
         let delay = max(0, date.timeIntervalSinceNow)
         resetTimer = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }

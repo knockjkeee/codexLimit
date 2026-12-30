@@ -27,10 +27,12 @@ struct CodexLimitApp: App {
                 if settings {
                     PreferencesView(model: model)
                 } else {
-                    Dashboard(model: model, compact: false, settings: $settings)
+                    ScrollView {
+                        Dashboard(model: model, compact: false, settings: $settings)
+                    }.scrollBounceBehavior(.basedOnSize)
                 }
             }
-            .frame(width: 500, height: 585, alignment: .top)
+            .frame(width: 500, height: 710, alignment: .top)
         }
         .windowResizability(.contentSize)
         MenuBarExtra {
@@ -40,7 +42,7 @@ struct CodexLimitApp: App {
         } label: {
             Image(systemName: model.symbol)
             if let limits = model.limits {
-                Text("\(limits.label(300)) / \(limits.label(10080))\(model.stale ? " !" : "")")
+                Text("\(limits.menuLabel)\(model.stale ? " !" : "")")
             }
         }.menuBarExtraStyle(.window)
     }
@@ -51,12 +53,6 @@ extension Monitor {
         if !settings.enabled { return "pause.circle" }
         if !allowed { return checking ? "clock" : "lock.circle" }
         return stale || (limits == nil && !reading) ? "exclamationmark.circle" : "gauge.with.dots.needle.67percent"
-    }
-}
-
-extension Limits {
-    func label(_ minutes: Int) -> String {
-        window(minutes).map { "\($0.remaining)%" } ?? "—"
     }
 }
 
@@ -77,7 +73,7 @@ struct Dashboard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 12 : 18) {
+        VStack(alignment: .leading, spacing: compact ? 10 : 14) {
             HStack {
                 Image(systemName: model.symbol).font(.title)
                     .foregroundStyle(model.allowed ? Color.teal : .secondary)
@@ -95,27 +91,51 @@ struct Dashboard: View {
                 Text([account.email, account.planType, account.workspaceName].compactMap { $0 }.joined(separator: " · "))
                     .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
             }
-            VStack(spacing: 16) {
-                limit("5 часов", 300)
-                limit("Неделя", 10080)
+            VStack(spacing: 12) {
+                if let limits = model.limits {
+                    ForEach(limits.displayedPeriods, id: \.self) { minutes in
+                        if let item = limits.window(minutes) {
+                            limit(item, minutes)
+                        }
+                    }
+                    if limits.displayedPeriods.isEmpty {
+                        Text("Лимиты Codex недоступны").foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Нет данных о лимитах").foregroundStyle(.secondary)
+                }
                 Divider()
-                LabeledContent("Обновлено", value: time(model.updated)).font(.callout)
+                if model.limits != nil {
+                    UsageStats(model: model)
+                }
+                HStack {
+                    Label("Обновлено", systemImage: "clock")
+                    Spacer()
+                    Text(time(model.updated)).monospacedDigit()
+                }.font(.caption).foregroundStyle(.secondary)
             }
             .padding(16).background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
-            VStack(spacing: 9) {
-                LabeledContent("Внешний IP") {
-                    Text(model.ip ?? "—").textSelection(.enabled).monospacedDigit()
+            VStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    statRow("globe", .teal, "Внешний IP", model.ip).textSelection(.enabled)
                     if let ip = model.ip {
                         Menu {
                             Button("В белый список") { model.add(ip, denied: false) }
                             Button("В чёрный список") { model.add(ip, denied: true) }
                         } label: { Image(systemName: "plus.circle") }
-                        .menuStyle(.borderlessButton).fixedSize().help("Добавить IP в список")
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Добавить IP в список")
                     }
                 }
-                LabeledContent("Локальный IP", value: model.local).textSelection(.enabled)
-                LabeledContent("Последняя проверка", value: time(model.checked)).font(.callout)
+                statRow("network", .indigo, "Локальный IP", model.local).textSelection(.enabled)
+                Divider()
+                HStack {
+                    Label("Проверка IP", systemImage: "clock")
+                    Spacer()
+                    Text(time(model.checked)).monospacedDigit()
+                }.font(.caption).foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
             HStack {
                 Button("Проверить IP") { model.check() }.disabled(model.checking)
                 Spacer()
@@ -140,18 +160,115 @@ struct Dashboard: View {
         date?.formatted(date: .abbreviated, time: .standard) ?? "—"
     }
 
-    private func limit(_ title: String, _ minutes: Int) -> some View {
-        let item = model.limits?.window(minutes)
-        return VStack(alignment: .leading, spacing: 5) {
+    private func limit(_ item: WindowLimit, _ minutes: Int) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
-                Text(title).font(.headline)
+                Text(minutes == 300 ? "5 часов" : "Неделя").font(.headline)
                 Spacer()
-                Text(model.limits?.label(minutes) ?? "—").font(.title2.bold()).monospacedDigit()
+                Text(item.label).font(.title2.bold()).monospacedDigit()
             }
-            ProgressView(value: Double(item?.remaining ?? 0), total: 100)
-                .tint((item?.remaining ?? 100) <= 10 ? .orange : .teal)
-            Text("Сброс  ·  " + time(item?.reset)).font(.caption).foregroundStyle(.secondary)
+            ProgressView(value: Double(item.remaining), total: 100)
+                .tint(item.remaining <= 10 ? .orange : .teal)
+            Text("Сброс  ·  " + time(item.reset)).font(.caption).foregroundStyle(.secondary)
+            if item.remaining > 0, !model.stale, let reset = item.reset,
+               let forecast = model.forecasts[minutes] {
+                if let end = forecast.exhaustion {
+                    Text(end < reset ? "При таком темпе закончится ≈ " + end.formatted(date: .abbreviated, time: .shortened)
+                                     : "При таком темпе хватит до сброса")
+                        .font(.caption).foregroundStyle(end < reset ? Color.orange : .secondary)
+                } else {
+                    Text("Для прогноза нужны замеры расхода").font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
+    }
+}
+
+struct UsageStats: View {
+    let model: Monitor
+    private var tokens: TokenUsage? { model.tokens }
+    @State private var showActivity = false
+    @State private var confirmation: ResetOffer?
+
+    private var dayTitle: String {
+        guard let raw = tokens?.latest?.startDate else { return "Токены за день" }
+        let date = String(raw.prefix(10))
+        let parser = Date.ISO8601FormatStyle().year().month().day()
+        guard let day = try? parser.parse(date) else { return "Токены · " + date }
+        var style = Date.FormatStyle().day().month(.abbreviated).year()
+        style.timeZone = parser.timeZone
+        return "Токены · " + day.formatted(style)
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Button { showActivity = true } label: {
+                HStack(spacing: 5) {
+                    statRow("chart.bar.fill", .teal, dayTitle, tokens?.latest?.tokens.formatted())
+                        .textSelection(.disabled)
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(tokens == nil)
+            .help("Активность по месяцам")
+            .popover(isPresented: $showActivity, arrowEdge: .trailing) {
+                if let tokens {
+                    TokenActivity(tokens: tokens)
+                } else {
+                    Text("Статистика недоступна").padding()
+                }
+            }
+            statRow("square.stack.3d.up.fill", .indigo, "Токены за всё время", tokens?.summary.lifetimeTokens?.formatted()).textSelection(.enabled)
+            statRow("arrow.counterclockwise", .orange, "Досрочные сбросы", model.resetCount?.formatted())
+                .help("Сколько досрочных сбросов доступно")
+            if let offer = model.resetOffer {
+                HStack {
+                    if let expiry = offer.credit?.expiry {
+                        Text("До " + expiry.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Использовать") { confirmation = offer }
+                        .controlSize(.small)
+                        .disabled(model.reading || model.limits?.windows.contains { $0.remaining < 100 } != true)
+                }
+            }
+            if let message = model.resetMessage {
+                Text(message).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider().padding(.top, 2)
+        }
+        .alert("Использовать один сброс?", isPresented: Binding(
+            get: { confirmation != nil },
+            set: { if !$0 { confirmation = nil } }
+        ), presenting: confirmation) { offer in
+            Button("Отмена", role: .cancel) {}
+            Button("Использовать", role: .destructive) { model.redeem(offer) }
+        } message: { offer in
+            let account = offer.identity.account
+            let name = [account?.email ?? offer.identity.userId ?? offer.accountId, account?.workspaceName]
+                .compactMap { $0 }.joined(separator: " · ")
+            Text("\(name)\nБудет потрачен один из доступных сбросов (\(offer.count)). Отменить действие нельзя.")
+        }
+    }
+
+}
+
+private func statRow(_ icon: String, _ color: Color, _ title: String, _ value: String?) -> some View {
+    HStack(spacing: 8) {
+        Image(systemName: icon)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: 24, height: 24)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+            .accessibilityHidden(true)
+        Text(title).fixedSize().font(.callout).foregroundStyle(.secondary)
+        Spacer(minLength: 4)
+        Text(value ?? "—")
+            .font(.system(size: 15, weight: .semibold, design: .rounded))
+            .monospacedDigit().lineLimit(2).multilineTextAlignment(.trailing).minimumScaleFactor(0.75)
     }
 }
 

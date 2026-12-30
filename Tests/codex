@@ -4,9 +4,13 @@ echo "launch $*" >> "$log"
 if [ "$1" = "--help" ]; then echo "  app-server  Run"; exit 0; fi
 while IFS= read -r line; do
     echo "$line" >> "$log"
-    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([-0-9]*\).*/\1/p')
     mode=$(cat "$CODEX_HOME/mode" 2>/dev/null)
     case "$mode:$line" in
+      denied:*consume*) printf '{"id":%s,"result":{"outcome":"nothingToReset"}}\n' "$id"; continue ;;
+      switch:*rateLimits*) printf '{"id":%s,"result":{"accountId":"other","rateLimitResetCredits":{"availableCount":2},"rateLimits":{"primary":{"usedPercent":90,"windowDurationMins":300}}}}\n' "$id"; continue ;;
+      spent:*rateLimits*) printf '{"id":%s,"result":{"rateLimitResetCredits":{"availableCount":0},"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300}}}}\n' "$id"; continue ;;
+      legacy:*usage*) printf '{"id":%s,"error":{"code":-32601,"message":"Unknown method"}}\n' "$id"; continue ;;
       offline:*rateLimits*) exit 1 ;;
       logout:*account*read*) printf '{"id":%s,"result":{"account":null}}\n' "$id"; continue ;;
       changed:*rateLimits*) exit 1 ;;
@@ -15,7 +19,9 @@ while IFS= read -r line; do
     case "$line" in
       *initialized*) continue ;;
       *initialize*) result='{}' ;;
-      *rateLimits*) result='{"rateLimitsByLimitId":{"codex":{"secondary":{"usedPercent":24,"windowDurationMins":300},"primary":{"usedPercent":100,"windowDurationMins":10080}}}}' ;;
+      *consume*) result='{"outcome":"reset"}'; echo spent > "$CODEX_HOME/mode" ;;
+      *usage*) result='{"summary":{"lifetimeTokens":5000000000},"dailyUsageBuckets":[{"startDate":"2026-12-30","tokens":12345},{"startDate":"2026-12-29","tokens":7}]}' ;;
+      *rateLimits*) result='{"rateLimitResetCredits":{"availableCount":2,"credits":[{"id":"later","status":"available"},{"id":"soon","status":"available","expiresAt":2100000000}]},"rateLimitsByLimitId":{"codex":{"secondary":{"usedPercent":24,"windowDurationMins":300},"primary":{"usedPercent":100,"windowDurationMins":10080}}}}' ;;
       *) result='{"account":{"type":"chatgpt","email":"test@example.com"}}' ;;
     esac
     printf '{"id":%s,"result":%s}\n' "$id" "$result"

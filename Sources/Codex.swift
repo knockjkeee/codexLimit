@@ -5,6 +5,7 @@ struct WindowLimit: Decodable {
     let windowDurationMins: Int?
     let resetsAt: TimeInterval?
     var remaining: Int { 100 - min(100, max(0, usedPercent)) }
+    var label: String { "\(remaining)%" }
     var reset: Date? { resetsAt.map(Date.init(timeIntervalSince1970:)) }
 }
 
@@ -12,10 +13,47 @@ struct Limits: Decodable {
     let primary: WindowLimit?
     let secondary: WindowLimit?
     var windows: [WindowLimit] { [primary, secondary].compactMap { $0 } }
+    var displayedPeriods: [Int] { [300, 10080].filter { window($0) != nil } }
+    var menuLabel: String {
+        let labels = displayedPeriods.compactMap { window($0)?.label }
+        return labels.isEmpty ? "—" : labels.joined(separator: " / ")
+    }
+
     func window(_ minutes: Int) -> WindowLimit? { windows.first { $0.windowDurationMins == minutes } }
 }
 
+struct TokenUsage: Decodable {
+    struct Summary: Decodable {
+        let lifetimeTokens, peakDailyTokens, longestRunningTurnSec: Int64?
+        let currentStreakDays, longestStreakDays: Int?
+    }
+    struct Day: Decodable {
+        let startDate: String
+        let tokens: Int64
+    }
+    let summary: Summary
+    let dailyUsageBuckets: [Day]?
+    var latest: Day? { dailyUsageBuckets?.max { $0.startDate < $1.startDate } }
+}
+
 struct Usage: Decodable {
+    struct Credit: Decodable, Equatable {
+        let id: String
+        let status: String
+        let expiresAt: TimeInterval?
+        var expiry: Date? { expiresAt.map(Date.init(timeIntervalSince1970:)) }
+    }
+
+    struct ResetCredits: Decodable {
+        let availableCount: Int
+        let credits: [Credit]?
+
+        func next(at now: Date) -> Credit? {
+            credits?.filter { $0.status == "available" && ($0.expiry ?? .distantFuture) > now }
+                .min { ($0.expiry ?? .distantFuture) < ($1.expiry ?? .distantFuture) }
+        }
+    }
+    let rateLimitResetCredits: ResetCredits?
     let accountId: String?
     let rateLimitsByLimitId: [String: Limits]?
     let rateLimits: Limits?
@@ -37,6 +75,8 @@ struct Identity: Equatable, Decodable {
 @MainActor
 final class Codex {
     enum Event {
+        case tokens(TokenUsage)
+        case reset(String?)
         case account(Identity), usage(Usage), login, unavailable, disconnected, changed, refresh
     }
     var onEvent: (Event) -> Void = { _ in }
@@ -148,6 +188,15 @@ final class Codex {
         onEvent(.disconnected)
     }
 
+    private static let consumeMethod = "account/rateLimitResetCredit/consume"
+
+    func consume(creditId: String?) {
+        guard process != nil, pending == nil else { fail(); return }
+        var params = ["idempotencyKey": UUID().uuidString]
+        params["creditId"] = creditId
+        request(Self.consumeMethod, params)
+    }
+
     private func request(_ method: String, _ params: [String: Any] = [:]) {
         serial += 1
         pending = method
@@ -168,15 +217,28 @@ final class Codex {
         if let method = message["method"] as? String {
             switch method {
             case "account/updated":
-                if pending != "initialize" { pending = nil; deadline?.cancel(); onEvent(.changed) }
+                if pending != "initialize" { serial += 1; pending = nil; deadline?.cancel(); onEvent(.changed) }
             case "account/rateLimits/updated": onEvent(.refresh)
             default: break
             }
             return
         }
-        guard message["id"] as? Int == serial, let method = pending else { return }
+        guard let id = message["id"] as? Int else { return }
+        // Optional statistics must never delay limits or fail the main request.
+        if id == -serial, pending == nil, let result = message["result"] as? [String: Any],
+           let data = try? JSONSerialization.data(withJSONObject: result),
+           let tokens = try? JSONDecoder().decode(TokenUsage.self, from: data) {
+            onEvent(.tokens(tokens))
+            return
+        }
+        guard id == serial, let method = pending else { return }
         pending = nil
         deadline?.cancel()
+        if method == Self.consumeMethod {
+            let result = message["result"] as? [String: Any]
+            onEvent(.reset(result?["outcome"] as? String))
+            return
+        }
         guard let result = message["result"] as? [String: Any],
               let payload = try? JSONSerialization.data(withJSONObject: result) else {
             let error = message["error"] as? [String: Any]
@@ -197,6 +259,9 @@ final class Codex {
         case "account/rateLimits/read":
             guard let usage = try? JSONDecoder().decode(Usage.self, from: payload) else { fail(); return }
             onEvent(.usage(usage))
+            if process != nil, pending == nil, usage.codex != nil {
+                send(["method": "account/usage/read", "params": [:], "id": -serial])
+            }
         default: break
         }
     }
